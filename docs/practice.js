@@ -1,0 +1,431 @@
+'use strict';
+const $ = selector => document.querySelector(selector);
+const modeButtons = [...document.querySelectorAll('[data-mode]')];
+const entry = $('#entry');
+const draft = $('#draft');
+const wordBank = [...new Set(words)];
+const articles = new Map(passages);
+const memory = new Map();
+$('#bankInfo').textContent = '共 ' + wordBank.length.toLocaleString('zh-TW') + ' 個詞語、' +
+  articles.size.toLocaleString('zh-TW') + ' 篇短文，每輪隨機抽題。';
+
+function read(key) {
+  try { return JSON.parse(localStorage.getItem(key)) ?? memory.get(key); }
+  catch { return memory.get(key); }
+}
+function save(key, value) {
+  memory.set(key, value);
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
+}
+
+// Draw unseen items throughout a cycle. Keep the preceding half-bank out
+// of early draws when a new cycle begins, including after page reloads.
+function draw(kind, pool) {
+  const key = 'zike.deck.' + kind;
+  const saved = read(key) || {};
+  const seen = new Set(Array.isArray(saved.seen) ? saved.seen : []);
+  const recent = Array.isArray(saved.recent) ? saved.recent : [];
+  let choices = pool.filter(item => !seen.has(item));
+  if (!choices.length) {
+    seen.clear();
+    choices = pool;
+  }
+  const recentSet = new Set(recent);
+  const older = choices.filter(item => !recentSet.has(item));
+  const eligible = older.length ? older : choices;
+  const item = eligible[Math.floor(Math.random() * eligible.length)];
+  seen.add(item);
+  save(key, { seen: [...seen], recent: [...recent, item].slice(-Math.floor(pool.length / 2)) });
+  return item;
+}
+
+// Align the draft to the nearest reference prefix during typing. On submission
+// align to the whole passage so omitted, extra and replaced characters count.
+function compare(target, typed, complete) {
+  const n = target.length, m = typed.length;
+  const distance = Array.from({length: m + 1}, () => new Uint16Array(n + 1));
+  for (let j = 0; j <= n; j++) distance[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    distance[i][0] = i;
+    for (let j = 1; j <= n; j++) {
+      distance[i][j] = Math.min(distance[i-1][j]+1, distance[i][j-1]+1,
+        distance[i-1][j-1] + Number(typed[i-1] !== target[j-1]));
+    }
+  }
+  let last = n;
+  if (!complete) {
+    last = Math.min(m,n);
+    for (let j = 0; j <= n; j++) {
+      if (distance[m][j] < distance[m][last]) last = j;
+    }
+  }
+  const marks = Array(n).fill('');
+  const steps = [];
+  let i = m, j = last, good = 0;
+  while (i || j) {
+    const same = i && j && typed[i-1] === target[j-1];
+    if (i && j && distance[i][j] === distance[i-1][j-1] + Number(!same)) {
+      steps.push({index:i-1, matched:Boolean(same)});
+      marks[--j] = same ? 'matched' : 'missed';
+      if (same) good++;
+      i--;
+    } else if (j && distance[i][j] === distance[i][j-1]+1) {
+      steps.push({index:i, matched:false});
+      marks[--j] = 'missed';
+    } else { steps.push({index:--i, matched:false}); }
+  }
+  if (!complete && last < n) marks[last] = 'cursor';
+  return {good, errors: distance[m][last], marks, steps:steps.reverse()};
+}
+
+const listeningBook = new Map(passages.slice(0,30));
+let spoken = null;
+function stopReading() {
+  if (!spoken) return;
+  spoken = null;
+  window.speechSynthesis.cancel();
+}
+function playReading() {
+  stopReading();
+  const synth = window.speechSynthesis;
+  if (!synth || !window.SpeechSynthesisUtterance) {
+    $('#audioState').textContent = '這個瀏覽器無法朗讀，請使用支援中文朗讀的瀏覽器。';
+    return;
+  }
+  const text = listeningBook.get($('#articleTitle').textContent);
+  const lines = text.match(/[^。！？；]+[。！？；]?/gu) || [text];
+  const voices = synth.getVoices();
+  const voice = voices.find(v=>/^zh[-_]TW/i.test(v.lang)) || voices.find(v=>/^(zh|cmn)/i.test(v.lang) && !/HK|yue/i.test(v.lang));
+  function readLine(i) {
+    const line = new SpeechSynthesisUtterance(lines[i]);
+    spoken = line;
+    if (voice) line.voice = voice;
+    line.lang = voice?.lang || 'zh-TW';
+    line.rate = 0.86;
+    line.onend = () => {
+      if (spoken !== line) return;
+      if (i+1 < lines.length) readLine(i+1);
+      else {spoken=null; $('#audioState').textContent='播放完畢，可以再聽一次。';}
+    };
+    line.onerror = () => {
+      if (spoken !== line) return;
+      spoken=null;
+      $('#audioState').textContent='朗讀失敗，請確認裝置已安裝中文語音，再重新播放。';
+    };
+    synth.speak(line);
+  }
+  $('#audioState').textContent='正在朗讀…';
+  readLine(0);
+}
+const listenChars = value => [...value.replace(/[\p{P}\s]/gu,'')];
+$('#playReading').onclick = playReading;
+$('#stopReading').onclick = ()=>{ stopReading(); $('#audioState').textContent='已停止，可從頭重播。'; };
+window.addEventListener('pagehide',stopReading);
+
+let mode = ['article','listen'].includes(read('zike.mode')) ? read('zike.mode') : 'word';
+let minutes = 1, question, reference, startTime, timer, correct, wrong, chars, finished, composing;
+let answered, streak, lastDraft;
+let engineContext;
+let engineBuffers;
+let rewardLevel = 0;
+// Each tier may sound only on its first activation in a round.
+const soundedLevels = new Set();
+let passVersion = 0;
+let passAnimation;
+let passSound;
+let replayTimer;
+const passDuration = 3000;
+const engineDuration = 1500;
+const engineVolume = 0.5;
+const replayDelay = 5000;
+function prepareEngineAudio() {
+  const EngineContext = window.AudioContext || window.webkitAudioContext;
+  if (!EngineContext) return;
+  try {
+    engineContext ??= new EngineContext();
+    engineBuffers ??= [1,2,3].map(level => {
+      const encoded = document.getElementById('engine-'+level).src.split(',')[1];
+      const bytes = Uint8Array.from(atob(encoded), ch=>ch.charCodeAt(0));
+      return engineContext.decodeAudioData(bytes.buffer).catch(()=>null);
+    });
+    if (engineContext.state === 'suspended') engineContext.resume().catch(()=>{});
+  } catch {}
+}
+for (const gesture of ['pointerdown','keydown']) {
+  document.addEventListener(gesture, prepareEngineAudio, {capture:true, passive:true});
+}
+function stopPass() {
+  passVersion++;
+  clearTimeout(replayTimer);
+  passAnimation?.cancel();
+  passAnimation = null;
+  // Also cancel a sound scheduled for later in the current pass.
+  if (passSound) {
+    try { passSound.stop(); } catch {}
+    passSound = null;
+  }
+  for (const photo of $('.raceway').children) photo.hidden = true;
+}
+
+function startEngine(buffer, delayMs = 0) {
+  if (!buffer || engineContext?.state !== 'running') return;
+  const source = engineContext.createBufferSource();
+  const gain = engineContext.createGain();
+  // The embedded recordings are loudness-matched offline (~-12 LUFS).
+  gain.gain.value = engineVolume;
+  source.buffer = buffer;
+  source.connect(gain).connect(engineContext.destination);
+  source.onended = () => {
+    if (passSound === source) passSound = null;
+    source.disconnect();
+    gain.disconnect();
+  };
+  source.start(engineContext.currentTime + Math.max(0, delayMs) / 1000, 0,
+    Math.min(buffer.duration, engineDuration / 1000));
+  passSound = source;
+}
+
+async function runPass(withSound = false) {
+  const version = passVersion;
+  if (!rewardLevel || document.hidden) return;
+  const level = rewardLevel;
+  const photo = $('.reward-photo[data-level="' + level + '"]');
+  const [buffer] = await Promise.all([
+    withSound ? engineBuffers?.[level - 1] : null,
+    photo.decode().catch(() => {})
+  ]);
+  requestAnimationFrame(() => {
+    if (version !== passVersion || document.hidden) return;
+    const frames = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      ? [{left:'50%', transform:'translate(-50%, -50%)'}, {left:'50%', transform:'translate(-50%, -50%)'}]
+      : [{left:'100%', transform:'translate(0, -50%)'}, {left:'0%', transform:'translate(-100%, -50%)'}];
+    photo.hidden = false;
+    passAnimation = photo.animate(frames, {duration:passDuration, fill:'both'});
+    passAnimation.startTime = document.timeline.currentTime;
+    // Hamilton: center the 1.5-second clip on the 3-second visual pass.
+    // Keep the other reward timings unchanged.
+    const soundDelay = level === 1 && buffer
+      ? (passDuration - Math.min(engineDuration, buffer.duration * 1000)) / 2
+      : 0;
+    startEngine(buffer, soundDelay);
+    passAnimation.onfinish = () => {
+      if (version !== passVersion) return;
+      photo.hidden = true;
+      passAnimation.cancel();
+      passAnimation = null;
+      replayTimer = setTimeout(runPass, replayDelay);
+    };
+  });
+}
+
+function displayReward(level) {
+  if (level === rewardLevel) {
+    $('#practice').dataset.tier = String(level);
+    return;
+  }
+  // One current tier controls the vehicle, input, button and flames.
+  // Stop the moving photo, replay timer and pending/playing audio immediately.
+  stopPass();
+  rewardLevel = level;
+  $('#practice').dataset.tier = String(level);
+  if (level) {
+    const first = !soundedLevels.has(level);
+    soundedLevels.add(level);
+    runPass(first);
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  stopPass();
+  if (!document.hidden && rewardLevel) runPass();
+});
+window.addEventListener('pagehide', stopPass);
+function countStreak(steps) {
+  for (const step of steps) {
+    if (step.matched) streak++;
+    else {
+      streak = 0;
+      displayReward(0);
+    }
+  }
+  // Only the CURRENT consecutive correct count matters, never a round's peak.
+  displayReward(Math.min(3, Math.floor(streak / 10)));
+}
+const timeButtons = [1,2,3].map(n => {
+  const button = document.createElement('button');
+  button.textContent = n+' 分鐘';
+  button.onclick = () => { minutes = n; reset(); entry.focus(); };
+  $('.times').append(button);
+  return button;
+});
+const elapsed = () => startTime === null ? 0 : Math.max(0, Date.now()-startTime);
+function updateStats(good, bad) {
+  $('#good').textContent = good;
+  $('#bad').textContent = bad;
+  $('#rate').textContent = good+bad ? Math.round(good*100/(good+bad))+'%' : '—';
+}
+function nextQuestion() {
+  question = draw('word', wordBank);
+  $('#word').textContent = question;
+  $('#counter').textContent = '第 '+(answered+1)+' 題';
+}
+function renderArticle(complete = false) {
+  const listening = mode === 'listen';
+  const typed = listening ? listenChars(draft.value) : [...draft.value];
+  const score = compare(reference, typed, complete);
+  const committed = typed.join('');
+  if (!complete && committed !== lastDraft) {
+    const old = [...lastDraft];
+    let prefix = 0;
+    while (prefix < old.length && old[prefix] === typed[prefix]) prefix++;
+    if (prefix < old.length) {
+      streak = 0;
+      displayReward(0);
+    }
+    let end = typed.length, oldEnd = old.length;
+    while (end > prefix && oldEnd > prefix && typed[end-1] === old[oldEnd-1]) {end--; oldEnd--;}
+    countStreak(score.steps.filter(step=>step.index>=prefix && step.index<end));
+    lastDraft = committed;
+  }
+  if (!listening) score.marks.forEach((mark,i) => { $('#reference').children[i].className = mark; });
+  $('#progress').textContent = '已輸入 '+typed.length+'／'+reference.length+' 字元';
+  $('#submitArticle').disabled = composing || !typed.length;
+  updateStats(score.good, score.errors);
+  return score;
+}
+function newArticle() {
+  const listening = mode === 'listen';
+  const book = listening ? listeningBook : articles;
+  const title = draw(mode, [...book.keys()]);
+  reference = listening ? listenChars(book.get(title)) : [...book.get(title)];
+  $('#articleTitle').textContent = title;
+  $('#length').textContent = reference.length+(listening ? ' 字（不計標點）' : ' 字（含標點）');
+  $('#reference').replaceChildren(...(listening ? [] : reference).map(c => {
+    const span = document.createElement('span');
+    span.textContent = c;
+    return span;
+  }));
+  draft.maxLength = reference.length*2;
+  renderArticle();
+}
+function finish() {
+  if (finished) return;
+  finished = true;
+  displayReward(0);
+  clearInterval(timer);
+  const article = mode !== 'word';
+  const duration = article ? Math.max(1,elapsed()/1000) : minutes*60;
+  let good = correct, errors = wrong;
+  if (article) {
+    const score = renderArticle(true);
+    chars = good = score.good;
+    errors = score.errors;
+    $('#summary').textContent = '〈'+$('#articleTitle').textContent+'〉共 '+reference.length+
+      ' 字元，正確 '+chars+'，錯、漏或多打 '+score.errors+'（含標點）。';
+  } else {
+    $('#summary').textContent = '共作答 '+answered+' 題，正確輸入 '+chars+' 個字。';
+  }
+  if (mode === 'listen') {
+    stopReading();
+    $('#summary').textContent='聽寫正確 '+good+' 字，錯、漏或多打 '+errors+' 字。';
+    $('#answerReview').hidden=false;
+    $('#answerText').textContent=listeningBook.get($('#articleTitle').textContent);
+    $('#yourText').textContent=draft.value;
+  } else recordResult({mode, chars, good, errors, duration, minutes}, !article || [...draft.value].length >= reference.length);
+  $('#speed').textContent = (Math.round(chars*600/duration)/10)+' 字／分鐘';
+  $('#wordExercise').hidden = $('#articleExercise').hidden = true;
+  $('.result').hidden = false;
+  $('#restart').hidden = true;
+  $('#again').textContent = article ? '練習下一篇' : '再練一次';
+  $('#status').textContent = '本次練習已結束';
+  timeButtons.forEach(b => b.disabled = false);
+}
+function tick() {
+  const article = mode !== 'word';
+  const sec = article ? Math.floor(elapsed()/1000) : Math.max(0, Math.ceil(minutes*60-elapsed()/1000));
+  $('#clock').textContent = [Math.floor(sec/60),sec%60].map(n=>String(n).padStart(2,'0')).join(':');
+  if (!article && sec === 0) finish();
+}
+function start() {
+  if (startTime !== null || finished) return;
+  startTime = Date.now();
+  timer = setInterval(tick,160);
+  if (mode === 'word') {
+    timeButtons.forEach(b=>b.disabled=true);
+    $('#status').textContent = '選字完成後，按 Enter 送出。';
+  }
+}
+function reset() {
+  stopReading();
+  clearResult();
+  clearInterval(timer);
+  startTime = null;
+  answered = correct = wrong = chars = streak = 0;
+  lastDraft = '';
+  soundedLevels.clear();
+  displayReward(0);
+  composing = finished = false;
+  entry.value = draft.value = '';
+  const article = mode !== 'word';
+  const labels = article ? ['已用時間','正確字元','錯誤字元'] : ['剩餘時間','正確字數','錯誤字數'];
+  document.querySelectorAll('.stat label').forEach((el,i)=>{if (i<labels.length) el.textContent=labels[i];});
+  modeButtons.forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===mode));
+  timeButtons.forEach((b,i)=>{b.disabled=false;b.setAttribute('aria-pressed',minutes===i+1);});
+  $('.times').hidden = article;
+  $('#wordExercise').hidden = article;
+  $('#articleExercise').hidden = !article;
+  $('.result').hidden = true;
+  $('#restart').hidden = false;
+  $('#restart').textContent = article ? '換一篇' : '↻ 重新開始';
+  $('#status').textContent = article ? '不限時，從第一個字開始計時。輸入整篇再交卷，即可參加短文榜。' : '開始輸入時計時，按 Enter 送出。';
+  const listening = mode === 'listen';
+  $('#listenControls').hidden = !listening;
+  $('#reference').hidden = listening;
+  $('#answerReview').hidden = true;
+  $('#viewRanks').hidden = listening;
+  $('label[for="draft"]').textContent = listening ? '輸入聽到的內容' : '輸入短文（含標點）';
+  draft.placeholder = listening ? '聽完後打出你聽到的內容。' : '照著上方短文輸入，完成後按「交卷」。';
+  $('#audioState').textContent = '';
+  if (listening) $('#status').textContent='共 30 篇。可重複播放，交卷後核對原文。標點和空格不計分。';
+  updateStats(0,0);
+  if (article) newArticle(); else nextQuestion();
+  tick();
+}
+function focusEntry() { (mode!=='word' ? draft : entry).focus(); }
+modeButtons.forEach(b=>b.onclick=()=>{
+  if (mode === b.dataset.mode) return;
+  mode = b.dataset.mode;
+  save('zike.mode',mode);
+  reset();
+  if (mode !== 'listen') loadBoard(mode);
+});
+for (const field of [entry,draft]) {
+  field.addEventListener('compositionstart',()=>{composing=true; start();});
+  field.addEventListener('compositionend',()=>{
+    composing=false;
+    if (field===draft && !finished) renderArticle();
+  });
+  field.addEventListener('input',event=>{
+    if (field.value) start();
+    if (field===draft && !event.isComposing && !composing && !finished) renderArticle();
+  });
+}
+$('#wordExercise form').onsubmit = e=>{
+  e.preventDefault();
+  if (mode!=='word' || composing || finished || !entry.value.trim()) return;
+  start(); tick();
+  if (finished) return;
+  const score = compare([...question], [...entry.value.trim()], true);
+  answered++;
+  correct += score.good;
+  chars = correct;
+  wrong += score.errors;
+  countStreak(score.steps);
+  $('#status').textContent = '「'+question+'」得 '+score.good+' 分。';
+  entry.value='';
+  updateStats(correct,wrong);
+  nextQuestion();
+  entry.focus();
+};
+$('#submitArticle').onclick=()=>{if (mode!=='word' && draft.value && !composing) {tick();finish();}};
+$('#restart').onclick=$('#again').onclick=()=>{reset();focusEntry();};
+setupPlayer();

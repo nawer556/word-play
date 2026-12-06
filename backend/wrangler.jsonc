@@ -1,0 +1,15 @@
+{
+  "name": "zike-ranks",
+  "main": "worker.mjs",
+  "compatibility_date": "2025-04-01",
+  "workers_dev": true,
+  "vars": { "ALLOWED_ORIGIN": "https://nawer556.github.io" },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "zike-ranks",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ]
+}
