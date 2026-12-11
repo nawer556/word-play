@@ -125,6 +125,7 @@ window.addEventListener('pagehide',stopReading);
 let mode = ['article','listen'].includes(read('zike.mode')) ? read('zike.mode') : 'word';
 let minutes = 1, question, reference, startTime, timer, correct, wrong, chars, finished, composing;
 let answered, streak, lastDraft;
+let blockedInputEscaped = false;
 let engineContext;
 let engineBuffers;
 let rewardLevel = 0;
@@ -330,6 +331,9 @@ function finish() {
     $('#answerReview').hidden=false;
     $('#answerText').textContent=listeningBook.get($('#articleTitle').textContent);
     $('#yourText').textContent=draft.value;
+  } else if (blockedInputEscaped) {
+    clearResult();
+    $('#scoreState').textContent = '本輪偵測到貼上或拖入文字，成績不列入排行榜。';
   } else recordResult({mode, chars, good, errors, duration, minutes}, !article || [...draft.value].length >= reference.length);
   $('#speed').textContent = (Math.round(chars*600/duration)/10)+' 字／分鐘';
   $('#wordExercise').hidden = $('#articleExercise').hidden = true;
@@ -364,6 +368,7 @@ function reset() {
   soundedLevels.clear();
   displayReward(0);
   composing = finished = false;
+  blockedInputEscaped = false;
   entry.value = draft.value = '';
   const article = mode !== 'word';
   const labels = article ? ['已用時間','正確字元','錯誤字元'] : ['剩餘時間','正確字數','錯誤字數'];
@@ -398,13 +403,41 @@ modeButtons.forEach(b=>b.onclick=()=>{
   reset();
   if (mode !== 'listen') loadBoard(mode);
 });
+// Block insertion routes, not ordinary IME composition or multi-character commits.
+function isBlockedInput(event) {
+  return /^insertFrom(?:Paste|Drop|Yank)/i.test(event.inputType || '');
+}
+function rejectTransfer(event) {
+  if (event.cancelable) event.preventDefault();
+  $('#status').textContent = '練習區禁止貼上或拖入文字，請使用鍵盤輸入。';
+}
 for (const field of [entry,draft]) {
+  field.addEventListener('paste', rejectTransfer);
+  field.addEventListener('drop', rejectTransfer);
+  field.addEventListener('dragover', event => {
+    if (event.cancelable) event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+  });
+  field.addEventListener('beforeinput', event => {
+    if (isBlockedInput(event)) rejectTransfer(event);
+  });
   field.addEventListener('compositionstart',()=>{composing=true; start();});
   field.addEventListener('compositionend',()=>{
     composing=false;
     if (field===draft && !finished) renderArticle();
   });
   field.addEventListener('input',event=>{
+    // Some browsers expose insertion only as a non-cancelable input event.
+    // Clear that insertion and disqualify this round rather than counting it.
+    if (isBlockedInput(event)) {
+      blockedInputEscaped = true;
+      field.value = '';
+      streak = 0;
+      displayReward(0);
+      if (field === draft && !finished) renderArticle();
+      $('#status').textContent = '偵測到貼上或拖入文字，本輪不列入排行榜；可重新開始。';
+      return;
+    }
     if (field.value) start();
     if (field===draft && !event.isComposing && !composing && !finished) renderArticle();
   });
