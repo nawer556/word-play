@@ -126,6 +126,39 @@ let mode = ['article','listen'].includes(read('zike.mode')) ? read('zike.mode') 
 let minutes = 1, question, reference, startTime, timer, correct, wrong, chars, finished, composing;
 let answered, streak, lastDraft;
 let blockedInputEscaped = false;
+let abnormalTyping = false;
+let typingBudget, observedText, compositionStartedAt;
+function addedCharacters(previous,current){
+  const a=[...previous],b=[...current];
+  let left=0,right=0;
+  while(left<a.length&&left<b.length&&a[left]===b[left]) left++;
+  while(right<a.length-left&&right<b.length-left&&a[a.length-1-right]===b[b.length-1-right]) right++;
+  return b.length-left-right;
+}
+function consumeTypingBudget(state, count, now, compositionMs=0){
+  const rate=10, capacity=32;
+  const dt=Math.max(0,now-state.at)/1000;
+  const extra=Math.max(0,compositionMs/1000*rate-capacity);
+  const available=Math.min(capacity,state.tokens+rate*dt)+extra;
+  return {at:now,tokens:Math.min(capacity,Math.max(0,available-count)),flagged:count>available+1e-6};
+}
+function exceedsRankSpeed(chars,duration){
+  return !Number.isFinite(duration)||duration<=0||chars*60>300*duration;
+}
+function observeCommittedText(field, event, compositionMs=0) {
+  if (finished || mode === 'listen' || field !== (mode === 'word' ? entry : draft)) return;
+  const count = addedCharacters(observedText, field.value);
+  observedText = field.value;
+  if (!count) return;
+  typingBudget = consumeTypingBudget(typingBudget, count, performance.now(), compositionMs);
+  if (typingBudget.flagged || (event && !event.isTrusted)) {
+    abnormalTyping = true;
+    $('#status').textContent = '偵測到異常輸入，本輪仍可練習，但不列入排行榜。';
+  }
+}
+function checkUnobservedText(field) {
+  if (field.value !== observedText && mode !== 'listen') abnormalTyping = true;
+}
 let engineContext;
 let engineBuffers;
 let rewardLevel = 0;
@@ -258,7 +291,7 @@ const timeButtons = [1,2,3].map(n => {
   $('.times').append(button);
   return button;
 });
-const elapsed = () => startTime === null ? 0 : Math.max(0, Date.now()-startTime);
+const elapsed = () => startTime === null ? 0 : Math.max(0, performance.now()-startTime);
 function updateStats(good, bad) {
   $('#good').textContent = good;
   $('#bad').textContent = bad;
@@ -334,6 +367,9 @@ function finish() {
   } else if (blockedInputEscaped) {
     clearResult();
     $('#scoreState').textContent = '本輪偵測到貼上或拖入文字，成績不列入排行榜。';
+  } else if (abnormalTyping || exceedsRankSpeed(chars, duration)) {
+    clearResult();
+    $('#scoreState').textContent = '本輪輸入速度或輸入行為異常，成績不列入排行榜。可重新練習。';
   } else recordResult({mode, chars, good, errors, duration, minutes}, !article || [...draft.value].length >= reference.length);
   $('#speed').textContent = (Math.round(chars*600/duration)/10)+' 字／分鐘';
   $('#wordExercise').hidden = $('#articleExercise').hidden = true;
@@ -351,7 +387,7 @@ function tick() {
 }
 function start() {
   if (startTime !== null || finished) return;
-  startTime = Date.now();
+  startTime = performance.now();
   timer = setInterval(tick,160);
   if (mode === 'word') {
     timeButtons.forEach(b=>b.disabled=true);
@@ -369,6 +405,10 @@ function reset() {
   displayReward(0);
   composing = finished = false;
   blockedInputEscaped = false;
+  abnormalTyping = false;
+  typingBudget = {at:performance.now(),tokens:32};
+  observedText = '';
+  compositionStartedAt = null;
   entry.value = draft.value = '';
   const article = mode !== 'word';
   const labels = article ? ['已用時間','正確字元','錯誤字元'] : ['剩餘時間','正確字數','錯誤字數'];
@@ -421,9 +461,16 @@ for (const field of [entry,draft]) {
   field.addEventListener('beforeinput', event => {
     if (isBlockedInput(event)) rejectTransfer(event);
   });
-  field.addEventListener('compositionstart',()=>{composing=true; start();});
-  field.addEventListener('compositionend',()=>{
+  field.addEventListener('compositionstart',()=>{
+    composing=true;
+    compositionStartedAt=performance.now();
+    start();
+  });
+  field.addEventListener('compositionend',event=>{
+    const spent = compositionStartedAt === null ? 0 : Math.max(0,performance.now()-compositionStartedAt);
+    compositionStartedAt=null;
     composing=false;
+    observeCommittedText(field,event,spent);
     if (field===draft && !finished) renderArticle();
   });
   field.addEventListener('input',event=>{
@@ -432,6 +479,7 @@ for (const field of [entry,draft]) {
     if (isBlockedInput(event)) {
       blockedInputEscaped = true;
       field.value = '';
+      observedText = '';
       streak = 0;
       displayReward(0);
       if (field === draft && !finished) renderArticle();
@@ -439,12 +487,14 @@ for (const field of [entry,draft]) {
       return;
     }
     if (field.value) start();
+    if (!event.isComposing && !composing) observeCommittedText(field,event);
     if (field===draft && !event.isComposing && !composing && !finished) renderArticle();
   });
 }
 $('#wordExercise form').onsubmit = e=>{
   e.preventDefault();
   if (mode!=='word' || composing || finished || !entry.value.trim()) return;
+  checkUnobservedText(entry);
   start(); tick();
   if (finished) return;
   const score = compare([...question], [...entry.value.trim()], true);
@@ -455,10 +505,11 @@ $('#wordExercise form').onsubmit = e=>{
   countStreak(score.steps);
   $('#status').textContent = '「'+question+'」得 '+score.good+' 分。';
   entry.value='';
+  observedText='';
   updateStats(correct,wrong);
   nextQuestion();
   entry.focus();
 };
-$('#submitArticle').onclick=()=>{if (mode!=='word' && draft.value && !composing) {tick();finish();}};
+$('#submitArticle').onclick=()=>{if (mode!=='word' && draft.value && !composing) {checkUnobservedText(draft);tick();finish();}};
 $('#restart').onclick=$('#again').onclick=()=>{reset();focusEntry();};
 setupPlayer();
