@@ -241,12 +241,8 @@ async function runPass(withSound = false) {
     photo.hidden = false;
     passAnimation = photo.animate(frames, {duration:passDuration, fill:'both'});
     passAnimation.startTime = document.timeline.currentTime;
-    // Hamilton: center the 1.5-second clip on the 3-second visual pass.
-    // Keep the other reward timings unchanged.
-    const soundDelay = level === 1 && buffer
-      ? (passDuration - Math.min(engineDuration, buffer.duration * 1000)) / 2
-      : 0;
-    startEngine(buffer, soundDelay);
+    // Start the engine with the first visible animation frame.
+    startEngine(buffer);
     passAnimation.onfinish = () => {
       if (version !== passVersion) return;
       photo.hidden = true;
