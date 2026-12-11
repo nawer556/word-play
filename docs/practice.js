@@ -151,13 +151,18 @@ function observeCommittedText(field, event, compositionMs=0) {
   observedText = field.value;
   if (!count) return;
   typingBudget = consumeTypingBudget(typingBudget, count, performance.now(), compositionMs);
-  if (typingBudget.flagged || (event && !event.isTrusted)) {
+  // IMEs and accessibility tools may emit non-native input events.
+  // Event provenance alone is not evidence of abnormal typing speed.
+  if (typingBudget.flagged) {
     abnormalTyping = true;
     $('#status').textContent = '偵測到異常輸入，本輪仍可練習，但不列入排行榜。';
   }
 }
 function checkUnobservedText(field) {
-  if (field.value !== observedText && mode !== 'listen') abnormalTyping = true;
+  // An IME may update the committed value after compositionend, before its
+  // final input event. Reconcile that text through the same speed budget;
+  // do not disqualify an entire round solely for an event-order mismatch.
+  if (field.value !== observedText && !composing) observeCommittedText(field);
 }
 let engineContext;
 let engineBuffers;
