@@ -32,7 +32,7 @@ async function verifyAndWrite(url, origin) {
     if (!res.ok || res.headers.get('access-control-allow-origin') !== origin || !Array.isArray(await res.json())) throw new Error('排行榜或 CORS 驗證失敗，請確認 Worker、D1、網站網域設定。');
   }
   writeFileSync(join(root,'docs','config.js'),'// 公開的共用排行榜服務網址，不是密碼。\nconst RANK_API_ORIGIN = '+JSON.stringify(url)+';\n');
-  console.log('\n兩個排行榜讀取及 CORS 驗證成功！已填好 docs/config.js。請上傳 docs/config.js、docs/rank.js、docs/index.html 到 GitHub 原本的 docs 資料夾。');
+  console.log('\n兩個排行榜讀取及 CORS 驗證成功！已填好 docs/config.js。請確認已套用 V8 遷移、部署新版 Worker、設定 Turnstile 和加密金鑰 TURNSTILE_SECRET，再上傳完整 docs 資料夾。');
 }
 try {
   if (Number(process.versions.node.split('.')[0]) < 22 || (Number(process.versions.node.split('.')[0]) === 22 && Number(process.versions.node.split('.')[1]) < 12)) throw new Error('請安裝 Node.js 22.12 或更新版本。');

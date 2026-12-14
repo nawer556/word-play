@@ -8,8 +8,48 @@ let boardLoading = false;
 async function api(path, options) {
   if (!RANK_API_ORIGIN) throw new Error('rank service not configured');
   const response = await fetch(new URL(path, RANK_API_ORIGIN), {cache:'no-store', signal:AbortSignal.timeout(12000), ...options});
-  if (!response.ok) throw new Error('request failed');
+  if (!response.ok) {
+    const err = await response.json().catch(()=>({}));
+    throw Object.assign(new Error(err.error || 'unavailable'), {status:response.status});
+  }
   return response.json();
+}
+function postRank(path, data) {
+  return api('/api/'+path, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+}
+
+// Start the server clock without delaying the first keystroke. Retain only
+// submitted answers, never raw keyboard events, IME drafts or corrections.
+let rankRun;
+function beginRank(mode,minutes,ids) {
+  if (!RANK_API_ORIGIN) return;
+  const run = rankRun = {mode,ids,name:playerName,answers:[]};
+  run.ready = postRank('start',{name:run.name,mode,ids,minutes:mode==='word'?minutes:0})
+    .then(data=>data.id).catch(()=>null);
+  if (mode==='word') {
+    run.timer = setTimeout(()=>{
+      run.progress = sendCheckpoint(run,run.answers.slice()).catch(()=>false);
+    },minutes*30000);
+  }
+}
+async function sendCheckpoint(run,answers) {
+  const id = await run.ready;
+  if (!id || run!==rankRun) return false;
+  const bytes = new TextEncoder().encode(JSON.stringify(answers));
+  const hash = await crypto.subtle.digest('SHA-256',bytes);
+  const digest = Array.from(new Uint8Array(hash), b=>b.toString(16).padStart(2,'0')).join('');
+  const body = {id,count:answers.length,digest};
+  try { return (await postRank('checkpoint',body)).ok; }
+  catch (err) {
+    if (run!==rankRun || err.status<500) return false;
+    return (await postRank('checkpoint',body)).ok;
+  }
+}
+function trackWord(answer) { rankRun?.answers.push(answer); }
+function stopCheckpoint() { clearTimeout(rankRun?.timer); }
+function cancelRank() {
+  stopCheckpoint();
+  rankRun = null;
 }
 async function loadBoard(selected, quiet = false) {
   boardMode = selected;
@@ -55,8 +95,41 @@ async function loadBoard(selected, quiet = false) {
     if (request === boardRequest) boardLoading = false;
   }
 }
+let verificationScript;
+function loadVerification() {
+  if (window.turnstile) return Promise.resolve(window.turnstile);
+  if (!verificationScript) {
+    verificationScript = new Promise((resolve,reject)=>{
+      const script = document.createElement('script');
+      const fail = ()=>{
+        clearTimeout(timeout);
+        script.remove();
+        reject(new Error('widget'));
+      };
+      const timeout = setTimeout(fail,15000);
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      script.async = true;
+      script.onerror = fail;
+      script.onload = ()=>window.turnstile?.ready(()=>{
+        clearTimeout(timeout);
+        resolve(window.turnstile);
+      });
+      document.head.append(script);
+    }).catch(err=>{verificationScript=null; throw err;});
+  }
+  return verificationScript;
+}
+function removeVerification(result) {
+  if (result?.widget != null) {
+    const id = result.widget;
+    result.widget = null;
+    window.turnstile?.remove(id);
+  }
+}
 function clearResult() {
+  const last = submission;
   submission = null;
+  removeVerification(last);
   $('#scoreState').textContent = '';
   $('#retry').hidden = true;
 }
@@ -68,20 +141,76 @@ function recordResult(score, completed) {
     $('#scoreState').textContent = completed ? '本次沒有正確字數，未列入排行榜。' : '輸入整篇短文後交卷，即可參與排名。';
     return;
   }
-  submission = {...score, name: playerName};
+  if (!rankRun || rankRun.mode!==score.mode) {
+    $('#scoreState').textContent = '未連上排行榜，本次只保留練習結果。';
+    return;
+  }
+  submission = {run:rankRun, mode:score.mode, name:rankRun.name,
+    answers:score.mode==='word'?rankRun.answers.slice():[draft.value]};
   sendResult(submission);
+}
+function submissionError(result,err) {
+  if (result!==submission) return;
+  removeVerification(result);
+  const messages = {
+    speed:'本輪超過排行榜每分鐘 240 字的上限，僅顯示練習結果。',
+    time:'練習時間與伺服器紀錄不符，本輪未登錄。請重新練習。',
+    expired:'本輪驗證時間已過，請重新練習。',
+    progress:'無法核對練習進度，本輪未登錄。請確認網路連線後重新練習。',
+    start:'開始練習時未連上排行榜，本輪未登錄。請確認網路連線後重新練習。',
+    used:'這一輪已處理過，請查看排行榜。',
+    invalid:'本輪資料無法核對，請重新整理網頁後再練習。',
+    incomplete:'輸入整篇短文後交卷，即可參與排名。'
+  };
+  const retry = !Object.hasOwn(messages,err.message);
+  $('#scoreState').textContent = retry ? (result.seal
+    ? '人機驗證或連線未完成，請在交卷後 5 分鐘內重試。'
+    : '暫時無法核對成績，請立即重試。') : messages[err.message];
+  $('#retry').hidden = !retry;
 }
 async function sendResult(result) {
   $('#retry').hidden = true;
+  $('#scoreState').textContent = '正在核對答案和練習時間…';
+  try {
+    const run = result.run;
+    const id = await run.ready;
+    if (!id) throw new Error('start');
+    if (run.mode==='word' && !await run.progress) throw new Error('progress');
+    if (result!==submission) return;
+    if (!result.seal) {
+      result.seal = await postRank('finish',{id,ids:run.ids,answers:result.answers});
+      if (result!==submission) return;
+      $('#speed').textContent = (result.seal.speed10/10)+' 字／分鐘';
+    }
+    $('#scoreState').textContent = '正在進行人機驗證，完成後會自動登錄成績。';
+    const verifier = await loadVerification();
+    if (result!==submission) return;
+    let settled = false;
+    const fail = ()=>{
+      if (!settled) {
+        settled = true;
+        submissionError(result,new Error('widget'));
+      }
+      return true;
+    };
+    result.widget = verifier.render($('#rankCheck'),{
+      sitekey:result.seal.sitekey, action:'rank', cData:id, size:'flexible',
+      retry:'never', 'error-callback':fail, 'expired-callback':fail, 'timeout-callback':fail,
+      callback:token=>{
+        if (settled || result!==submission) return;
+        settled = true;
+        claimResult(result,id,token);
+      }
+    });
+  } catch (err) { submissionError(result,err); }
+}
+async function claimResult(result,id,token) {
   $('#scoreState').textContent = '正在登錄成績…';
   try {
-    if (!RANK_API_ORIGIN) {
-      if (result === submission) $('#scoreState').textContent = '共用排行榜尚未啟用，本次成績未登錄。';
-      return;
-    }
-    const saved = await api('/api/ranks', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(result)});
+    const saved = await postRank('claim',{id,token});
     if (saved?.saved !== true) throw new Error('score not saved');
     if (result !== submission) return;
+    removeVerification(result);
     const name = boardNames[result.mode];
     $('#scoreState').textContent = name + '成績已登錄。';
     if (boardMode !== result.mode) return;
@@ -91,11 +220,7 @@ async function sendResult(result) {
     $('#scoreState').textContent = place
       ? '你的最佳成績目前排在' + name + '榜第 ' + place + ' 名。'
       : '成績已登錄，目前未進入' + name + '前十名。';
-  } catch {
-    if (result !== submission) return;
-    $('#scoreState').textContent = '成績還沒送出，請重試。';
-    $('#retry').hidden = false;
-  }
+  } catch (err) { submissionError(result,err); }
 }
 function enterAs(name) {
   playerName = name;
@@ -121,6 +246,7 @@ function setupPlayer() {
   };
   $('#nickname').oninput = () => $('#nickname').setCustomValidity('');
   $('#switchName').onclick = () => {
+    cancelRank();
     stopReading();
     clearInterval(timer);
     finished = true;

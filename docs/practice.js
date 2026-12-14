@@ -168,7 +168,7 @@ function consumeTypingBudget(state, count, now, compositionMs=0){
   return {at:now,tokens:Math.min(capacity,Math.max(0,available-count)),flagged:count>available+1e-6};
 }
 function exceedsRankSpeed(chars,duration){
-  return !Number.isFinite(duration)||duration<=0||chars*60>300*duration;
+  return !Number.isFinite(duration)||duration<=0||chars*60>240*duration;
 }
 function observeCommittedText(field, event, compositionMs=0) {
   if (finished || mode === 'listen' || field !== (mode === 'word' ? entry : draft)) return;
@@ -322,8 +322,35 @@ function updateStats(good, bad) {
   $('#bad').textContent = bad;
   $('#rate').textContent = good+bad ? Math.round(good*100/(good+bad))+'%' : '—';
 }
+// Commit to the local random deck on the first keystroke. Only count
+// questions actually shown towards the player's cross-round history.
+let wordPlan;
+function planWords() {
+  const {seen=[],recent=[]}=read('zike.deck.word')||{};
+  const used=new Set(Array.isArray(seen)?seen:[]);
+  const last=new Set(Array.isArray(recent)?recent:[]);
+  const groups=[[],[],[],[]];
+  wordBank.forEach((word,i)=>groups[(used.has(word)?2:0)+(last.has(word)?1:0)].push(i));
+  const ids=[];
+  for (const group of groups) {
+    while (group.length && ids.length<minutes*256) {
+      const i=Math.floor(Math.random()*group.length);
+      ids.push(group[i]);
+      group[i]=group.at(-1);
+      group.pop();
+    }
+  }
+  return {ids,used,recent:Array.isArray(recent)?recent:[]};
+}
 function nextQuestion() {
-  question = draw('word', wordBank);
+  if (!answered || answered>=wordPlan.ids.length) wordPlan=planWords();
+  const {ids,used,recent}=wordPlan;
+  question=wordBank[ids[answered%ids.length]];
+  if(used.has(question)) used.clear();
+  used.add(question);
+  recent.push(question);
+  if(recent.length>wordBank.length/2) recent.shift();
+  save('zike.deck.word',{seen:[...used],recent});
   $('#word').textContent = question;
   $('#counter').textContent = '第 '+(answered+1)+' 題';
 }
@@ -369,6 +396,7 @@ function newArticle() {
 function finish() {
   if (finished) return;
   finished = true;
+  stopCheckpoint();
   displayReward(0);
   clearInterval(timer);
   const article = mode !== 'word';
@@ -395,7 +423,10 @@ function finish() {
   } else if (unverifiedInput) {
     clearResult();
     $('#scoreState').textContent = '無法確認為手動輸入，本輪成績未登錄。請重新開始練習。';
-  } else if (abnormalTyping || exceedsRankSpeed(chars, duration)) {
+  } else if (exceedsRankSpeed(chars,duration)) {
+    clearResult();
+    $('#scoreState').textContent = '本輪超過排行榜每分鐘 240 字的上限，僅顯示練習結果。';
+  } else if (abnormalTyping) {
     clearResult();
     $('#scoreState').textContent = '本輪輸入速度或輸入行為異常，成績不列入排行榜。可重新練習。';
   } else recordResult({mode, chars, good, errors, duration, minutes}, !article || [...draft.value].length >= reference.length);
@@ -417,12 +448,15 @@ function start() {
   if (startTime !== null || finished) return;
   startTime = performance.now();
   timer = setInterval(tick,160);
+  if (mode!=='listen') beginRank(mode,minutes,mode==='word' ? wordPlan.ids :
+    [[...articles.keys()].indexOf($('#articleTitle').textContent)]);
   if (mode === 'word') {
     timeButtons.forEach(b=>b.disabled=true);
     $('#status').textContent = '選字完成後，按 Enter 送出。';
   }
 }
 function reset() {
+  cancelRank();
   stopReading();
   clearResult();
   clearInterval(timer);
@@ -451,7 +485,7 @@ function reset() {
   $('.result').hidden = true;
   $('#restart').hidden = false;
   $('#restart').textContent = article ? '換一篇' : '↻ 重新開始';
-  $('#status').textContent = article ? '不限時，從第一個字開始計時。輸入整篇再交卷，即可參加短文榜。' : '開始輸入時計時，按 Enter 送出。';
+  $('#status').textContent = article ? '從第一個字開始計時。1 小時內輸入整篇並交卷可參加短文榜，超時仍可練習。' : '開始輸入時計時，按 Enter 送出。';
   const listening = mode === 'listen';
   $('#listenControls').hidden = !listening;
   $('#reference').hidden = listening;
@@ -538,6 +572,7 @@ $('#wordExercise form').onsubmit = e=>{
   if (finished) return;
   verifyAnswer(entry);
   const score = compare([...question], [...entry.value.trim()], true);
+  trackWord(entry.value.trim());
   answered++;
   correct += score.good;
   chars = correct;

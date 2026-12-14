@@ -13,7 +13,7 @@ function fixture(file) {
   const ctx = vm.createContext({words:['年夜飯'], passages:[['文章','你好世界']],
     document:{hidden:true,querySelector:node, querySelectorAll:()=>[], createElement:()=>node(Symbol()), addEventListener(){}},
     window:{addEventListener(){}}, performance:{now:()=>now}, localStorage:{getItem(){return null},setItem(){}},
-    records:[], recordResult(score){ctx.records.push(score)}, setupPlayer(){}, clearResult(){}, setInterval(){}, clearInterval(){}, clearTimeout(){}});
+    records:[], recordResult(score){ctx.records.push(score)}, beginRank(){}, cancelRank(){}, stopCheckpoint(){}, trackWord(){}, setupPlayer(){}, clearResult(){}, setInterval(){}, clearInterval(){}, clearTimeout(){}});
   vm.runInContext(fs.readFileSync(file,'utf8'),ctx);
   const run = s => vm.runInContext(s,ctx);
   run('reset()');
@@ -65,7 +65,8 @@ test('paste is prevented and escaped paste disqualifies',f=>{
 });
 test('rank speed cap retained; restart clears flags',f=>{
   assert.equal(f.run('exceedsRankSpeed(45,60)'),false);
-  assert.equal(f.run('exceedsRankSpeed(301,60)'),true);
+  assert.equal(f.run('exceedsRankSpeed(240,60)'),false);
+  assert.equal(f.run('exceedsRankSpeed(287,60)'),true);
   f.run('abnormalTyping=true;reset()');assert.equal(f.flagged(),false);
 });
 function submitWord(f) {
