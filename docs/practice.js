@@ -152,6 +152,8 @@ function verifyAnswer(field) {
   // Tolerate an isolated compatibility edit alongside real typing.
   if (!confirmedChanges || unsupportedChanges >= 2) unverifiedInput = true;
 }
+// One sample per committed insertion, never the physical key or IME draft.
+let rhythm, pendingKey, pendingIME;
 let typingBudget, observedText, compositionStartedAt;
 function addedCharacters(previous,current){
   const a=[...previous],b=[...current];
@@ -168,7 +170,7 @@ function consumeTypingBudget(state, count, now, compositionMs=0){
   return {at:now,tokens:Math.min(capacity,Math.max(0,available-count)),flagged:count>available+1e-6};
 }
 function exceedsRankSpeed(chars,duration){
-  return !Number.isFinite(duration)||duration<=0||chars*60>240*duration;
+  return !Number.isFinite(duration)||duration<=0||chars*60>280*duration;
 }
 function observeCommittedText(field, event, compositionMs=0) {
   if (finished || mode === 'listen' || field !== (mode === 'word' ? entry : draft)) return;
@@ -176,6 +178,12 @@ function observeCommittedText(field, event, compositionMs=0) {
   observedText = field.value;
   if (!count) return;
   typingBudget = consumeTypingBudget(typingBudget, count, performance.now(), compositionMs);
+  const source = (event?.isTrusted ? 1 : 0) | (pendingKey ? 2 : 0) |
+    (trustedComposition || pendingIME ? 4 : 0);
+  if (startTime!==null && rhythm.length<2048) {
+    rhythm.push([Math.round(elapsed()/10),count,source]);
+  }
+  pendingKey = pendingIME = false;
   checkInputSource(event);
   if (typingBudget.flagged) {
     abnormalTyping = true;
@@ -425,7 +433,7 @@ function finish() {
     $('#scoreState').textContent = '無法確認為手動輸入，本輪成績未登錄。請重新開始練習。';
   } else if (exceedsRankSpeed(chars,duration)) {
     clearResult();
-    $('#scoreState').textContent = '本輪超過排行榜每分鐘 240 字的上限，僅顯示練習結果。';
+    $('#scoreState').textContent = '本輪超過排行榜每分鐘 280 字的上限，僅顯示練習結果。';
   } else if (abnormalTyping) {
     clearResult();
     $('#scoreState').textContent = '本輪輸入速度或輸入行為異常，成績不列入排行榜。可重新練習。';
@@ -470,6 +478,8 @@ function reset() {
   abnormalTyping = false;
   unverifiedInput = false;
   resetAnswerEvidence();
+  rhythm = [];
+  pendingKey = pendingIME = false;
   typingBudget = {at:performance.now(),tokens:32};
   observedText = '';
   compositionStartedAt = null;
@@ -525,6 +535,7 @@ for (const field of [entry,draft]) {
   field.addEventListener('keydown', event => {
     if (event.isTrusted && !event.ctrlKey && !event.metaKey &&
         (event.key?.length === 1 || event.key === 'Process' || event.isComposing)) {
+      pendingKey = true;
       lastInputAction = performance.now();
     }
   });
@@ -542,6 +553,7 @@ for (const field of [entry,draft]) {
     const spent = compositionStartedAt === null ? 0 : Math.max(0,performance.now()-compositionStartedAt);
     compositionStartedAt=null;
     composing=false;
+    pendingIME=trustedComposition;
     observeCommittedText(field,event,spent);
     if (trustedComposition || event.isTrusted) lastInputAction = performance.now();
     trustedComposition = false;
@@ -573,6 +585,7 @@ $('#wordExercise form').onsubmit = e=>{
   verifyAnswer(entry);
   const score = compare([...question], [...entry.value.trim()], true);
   trackWord(entry.value.trim());
+  pendingKey = pendingIME = false;
   answered++;
   correct += score.good;
   chars = correct;

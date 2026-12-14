@@ -65,7 +65,7 @@ test('paste is prevented and escaped paste disqualifies',f=>{
 });
 test('rank speed cap retained; restart clears flags',f=>{
   assert.equal(f.run('exceedsRankSpeed(45,60)'),false);
-  assert.equal(f.run('exceedsRankSpeed(240,60)'),false);
+  assert.equal(f.run('exceedsRankSpeed(280,60)'),false);
   assert.equal(f.run('exceedsRankSpeed(287,60)'),true);
   f.run('abnormalTyping=true;reset()');assert.equal(f.flagged(),false);
 });

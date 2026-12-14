@@ -28,14 +28,15 @@ function beginRank(mode,minutes,ids) {
     .then(data=>data.id).catch(()=>null);
   if (mode==='word') {
     run.timer = setTimeout(()=>{
-      run.progress = sendCheckpoint(run,run.answers.slice()).catch(()=>false);
+      run.cut = rhythm.length;
+      run.progress = sendCheckpoint(run,run.answers.slice(),rhythm.slice()).catch(()=>false);
     },minutes*30000);
   }
 }
-async function sendCheckpoint(run,answers) {
+async function sendCheckpoint(run,answers,samples) {
   const id = await run.ready;
   if (!id || run!==rankRun) return false;
-  const bytes = new TextEncoder().encode(JSON.stringify(answers));
+  const bytes = new TextEncoder().encode(JSON.stringify([answers,samples]));
   const hash = await crypto.subtle.digest('SHA-256',bytes);
   const digest = Array.from(new Uint8Array(hash), b=>b.toString(16).padStart(2,'0')).join('');
   const body = {id,count:answers.length,digest};
@@ -145,7 +146,7 @@ function recordResult(score, completed) {
     $('#scoreState').textContent = '未連上排行榜，本次只保留練習結果。';
     return;
   }
-  submission = {run:rankRun, mode:score.mode, name:rankRun.name,
+  submission = {samples:rhythm.slice(),run:rankRun, mode:score.mode, name:rankRun.name,
     answers:score.mode==='word'?rankRun.answers.slice():[draft.value]};
   sendResult(submission);
 }
@@ -153,7 +154,9 @@ function submissionError(result,err) {
   if (result!==submission) return;
   removeVerification(result);
   const messages = {
-    speed:'本輪超過排行榜每分鐘 240 字的上限，僅顯示練習結果。',
+    behavior:'這一輪的輸入節奏與操作紀錄有多項異常，僅保留練習結果。可重新練習。',
+    evidence:'本輪輸入紀錄不完整，請重新整理網頁後再練習。',
+    speed:'本輪超過排行榜每分鐘 280 字的上限，僅顯示練習結果。',
     time:'練習時間與伺服器紀錄不符，本輪未登錄。請重新練習。',
     expired:'本輪驗證時間已過，請重新練習。',
     progress:'無法核對練習進度，本輪未登錄。請確認網路連線後重新練習。',
@@ -178,7 +181,7 @@ async function sendResult(result) {
     if (run.mode==='word' && !await run.progress) throw new Error('progress');
     if (result!==submission) return;
     if (!result.seal) {
-      result.seal = await postRank('finish',{id,ids:run.ids,answers:result.answers});
+      result.seal = await postRank('finish',{id,ids:run.ids,answers:result.answers,samples:result.samples,cut:run.cut??0});
       if (result!==submission) return;
       $('#speed').textContent = (result.seal.speed10/10)+' 字／分鐘';
     }
