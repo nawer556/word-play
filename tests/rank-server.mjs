@@ -54,10 +54,11 @@ const {id}=await call('start',opts);
 assert.ok(id);
 const claim={id,token:'fixture'};
 assert.equal((await call('claim',claim)).status,409);
-const finish={id,ids,answers};
+const trace=(a,flag=7)=>a.map((s,i)=>[Math.floor(i*6000/a.length),[...s].length,flag]);
+const finish={id,ids,answers,samples:trace(answers),cut:10};
 assert.equal((await call('finish',finish)).status,422);
 now+=30000;
-const mid={id,count:10,digest:await hash(answers.slice(0,10))};
+const mid={id,count:10,digest:await hash([answers.slice(0,10),finish.samples.slice(0,10)])};
 assert.equal((await call('checkpoint',mid)).status,200);
 now+=30000;
 assert.equal((await call('finish',{...finish,chars:287})).status,400);
@@ -86,15 +87,15 @@ assert.equal(many.join('').length,287);
 const fast=(await call('start',opts)).id;
 now+=30000;
 const count=Math.floor(many.length/2);
-await call('checkpoint',{id:fast,count,digest:await hash(many.slice(0,count))});
+await call('checkpoint',{id:fast,count,digest:await hash([many.slice(0,count),trace(many).slice(0,count)])});
 now+=30000;
-assert.equal((await call('finish',{id:fast,ids,answers:many})).error,'speed');
+assert.equal((await call('finish',{id:fast,ids,answers:many,samples:trace(many),cut:count})).error,'speed');
 assert.equal(board().length,1);
 console.log('PASS: 287 correct characters in a timed 60s session rejected before ranking');
 const art={...opts,mode:'article',ids:[0],minutes:0};
 const articleId=(await call('start',art)).id;
 now+=60000;
-const submit={id:articleId,ids:[0],answers:[article[0]]};
+const submit={id:articleId,ids:[0],answers:[article[0]],samples:trace([...article[0]]),cut:0};
 assert.equal((await call('finish',{...submit,answers:['短']})).error,'incomplete');
 assert.equal((await call('finish',submit)).speed10,article[0].length*10);
 proof={...ok,cdata:articleId};
@@ -104,3 +105,35 @@ now+=3600001;
 assert.equal((await call('finish',{...submit,id:exp})).status,410);
 assert.equal(board().length,2);
 console.log('PASS: article completion, scoring, expiry and independent boards');
+
+for(const speed of [80,190,280,281]) {
+  const a=[];
+  let remain=speed;
+  for (const w of word) {
+    const part=[...w].slice(0,remain);
+    a.push(part.join(''));
+    remain-=part.length;
+    if(!remain) break;
+  }
+  const cut=Math.floor(a.length/2);
+  for(const flags of [1,7]) {
+    const {id}=await call('start',opts);
+    const samples=trace(a,flags);
+    const data={id,ids,answers:a,samples,cut};
+    now+=30000;
+    const digest=await hash([a.slice(0,cut),samples.slice(0,cut)]);
+    assert.equal((await call('checkpoint',{id,count:cut,digest})).status,200);
+    now+=30000;
+    assert.equal((await call('finish',{...data,samples:[]})).error,'evidence');
+    const out=await call('finish',data);
+    if(flags===1) assert.equal(out.error,'behavior');
+    else if(speed>280) assert.equal(out.error,'speed');
+    else assert.equal(out.speed10,speed*10);
+  }
+}
+console.log('PASS 80/190/280/281 regular unsupported input vs regular IME, missing evidence and speed boundary');
+const mobile=(await call('start',art)).id;
+now+=60000;
+const mobileTrace=trace([...article[0]],1).map(([t,n,f],i)=>[t+(i%3)*5,n,f]);
+assert.equal((await call('finish',{...submit,id:mobile,samples:mobileTrace})).status,200);
+console.log('PASS variable touch input without key events');

@@ -1,7 +1,7 @@
 const bankHash = 'f67f97221cc70ff3c24e72dd2089a377ce8dd4ba29764102c082ddb5e8219d72';
 const bankURL = 'https://nawer556.github.io/word-play/answers-' + bankHash.slice(0,12) + '.json';
 const sitekey = '0x4AAAAAAGupsKyJJ9RAkmCO';
-const maxCPM = 240;
+const maxCPM = 280;
 const json = (body, status=200) => Response.json(body,{status,headers:{'Cache-Control':'no-store'}});
 const fail = (error, status=400) => json({error},status);
 const encoder = new TextEncoder();
@@ -74,16 +74,53 @@ async function checkpoint(db,p,run,now) {
   if(!result.meta.changes && (run.checkpoint!==p.digest || run.checkpoint_count!==p.count)) return fail('used',409);
   return json({ok:true});
 }
+// Samples are untrusted evidence, not an identity proof. Time is in 10 ms units.
+// Flags indicate native commit, text key activity and native IME composition.
+function assess(samples,cut,run,elapsed,answers) {
+  const word=run.mode==='word';
+  if(!Array.isArray(samples) || !samples.length || samples.length>2048 ||
+    !Number.isInteger(cut) || cut<0 || cut>samples.length || (!word && cut!==0)) return 'evidence';
+  let last=-1, inserted=0, noInput=0, unsupported=0, combined=0;
+  const gaps=[];
+  for (let i=0;i<samples.length;i++) {
+    const item=samples[i];
+    if(!Array.isArray(item) || item.length!==3 || !item.every(Number.isSafeInteger)) return 'evidence';
+    const [t,n,flags]=item;
+    if(t<0 || t<last || t*10>elapsed+3000 || n<1 || n>400 || flags<0 || flags>7) return 'evidence';
+    if(word && (i<cut ? t*10>run.checkpoint_at-run.started+3000 :
+       t*10<run.checkpoint_at-run.started-15000)) return 'evidence';
+    if(i) gaps.push(t-last);
+    last=t;
+    inserted+=n;
+    if(!(flags&6)) noInput++;
+    if(!flags) unsupported++;
+    if(n>1 && !(flags&4)) combined++;
+  }
+  if(inserted<answers.reduce((n,a)=>n+[...a].length,0) || (word && samples.length<answers.length)) return 'evidence';
+  const size=samples.length;
+  if(size<12) return null;
+  gaps.sort((a,b)=>a-b);
+  const median=gaps[Math.floor(gaps.length/2)];
+  const regular=median>=4 && gaps.filter(x=>Math.abs(x-median)<=1).length>=0.9*gaps.length;
+  const missing=noInput>=0.9*size;
+  // Require corroboration. No keyboard alone is common on mobile. A steady
+  // typist using a real IME, even with no mistakes, remains eligible.
+  if((regular && (missing || combined>=0.9*size || unsupported>=3)) ||
+     (unsupported>=0.5*size && missing)) return 'behavior';
+  return null;
+}
 async function finish(db,p,run,now){
-  if(!exact(p,'answers id ids') || run.phase!=='playing') return fail('invalid');
+  if(!exact(p,'answers id ids samples cut') || run.phase!=='playing') return fail('invalid');
   const {ids,answers}=p;
   const word=run.mode==='word', elapsed=now-run.started, duration=word?run.minutes*60000:elapsed;
   if(!validDeck(run.mode,run.minutes,ids) || await hash(JSON.stringify(ids))!==run.deck ||
      !Array.isArray(answers) || !answers.length || answers.length>ids.length ||
      !answers.every(s=>typeof s==='string' && s.length>0 && s.length<=(word?80:200))) return fail('invalid');
   if(elapsed<1000 || (word && (elapsed<duration-2200 || elapsed>duration+12000))) return fail('time',422);
+  const issue=assess(p.samples,p.cut,run,elapsed,answers);
+  if(issue) return fail(issue,422);
   if(word && (!run.checkpoint || run.checkpoint_count>answers.length ||
-      await hash(JSON.stringify(answers.slice(0,run.checkpoint_count)))!==run.checkpoint)) return fail('progress',422);
+      await hash(JSON.stringify([answers.slice(0,run.checkpoint_count),p.samples.slice(0,p.cut)]))!==run.checkpoint)) return fail('progress',422);
   const items=(await bank())[run.mode];
   let good=0, errors=0, mid=0;
   for (let i=0;i<answers.length;i++) {
@@ -136,7 +173,7 @@ async function handle(req,env,url,now){
   if(req.headers.get('Origin')!==env.ALLOWED_ORIGIN) return fail('origin',403);
   if(!env.TURNSTILE_SECRET) return fail('not configured',503);
   if(req.headers.get('content-type')?.split(';')[0].trim()!=='application/json') return fail('content type',415);
-  const limit = path==='/api/finish' ? 32768 : 8192;
+  const limit = path==='/api/finish' ? 65536 : 8192;
   if(!req.body || Number(req.headers.get('content-length'))>limit) return fail('size',413);
   const reader=req.body.getReader(), decoder=new TextDecoder();
   let raw='', size=0;
