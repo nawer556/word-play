@@ -5,9 +5,19 @@ const entry = $('#entry');
 const draft = $('#draft');
 const wordBank = [...new Set(words)];
 const articles = new Map(passages);
+const listeningBook = new Map(passages);
+const sets = typeof lessons === 'undefined' ? {} : lessons;
+const dailySet = typeof everydaySet === 'undefined' ? new Set(words) : everydaySet;
+const picker = $('#collection');
+const grade = $('#grade');
+const schoolTitles = Object.values(sets).flat().map(([title])=>title);
+const articleId = title => {
+  const i = [...articles.keys()].indexOf(title);
+  return i >= 300 ? i + 80 : i;
+};
 const memory = new Map();
 $('#bankInfo').textContent = '共 ' + wordBank.length.toLocaleString('zh-TW') + ' 個詞語、' +
-  articles.size.toLocaleString('zh-TW') + ' 篇短文，每輪隨機抽題。';
+  articles.size.toLocaleString('zh-TW') + ' 篇白話短文、' + listeningBook.size + ' 篇聽寫（共用篇目）。';
 
 function read(key) {
   try { return JSON.parse(localStorage.getItem(key)) ?? memory.get(key); }
@@ -78,7 +88,7 @@ function compare(target, typed, complete) {
   return {good, errors: distance[m][last], marks, steps:steps.reverse()};
 }
 
-const listeningBook = new Map(passages.slice(0,30));
+
 let spoken = null;
 function stopReading() {
   if (!spoken) return;
@@ -333,12 +343,49 @@ function updateStats(good, bad) {
 // Commit to the local random deck on the first keystroke. Only count
 // questions actually shown towards the player's cross-round history.
 let wordPlan;
+function refreshBankHint(){
+  if (mode==='listen') return;
+  if (mode==='word' && !dailyOnly()) {
+    // Keep the displayed first question, but fill the rest from the expanded bank.
+    const plan=planWords(), first=wordPlan.ids[0];
+    wordPlan.ids=[first,...plan.ids.filter(id=>id!==first)].slice(0,minutes*256);
+  }
+  if ($('#status').textContent.startsWith('新題庫尚未')) {
+    $('#status').textContent=mode==='word'?'開始輸入時計時，按 Enter 送出。':'從第一個字開始計時。1 小時內輸入整篇並交卷可參加短文榜，超時仍可練習。';
+  }
+  syncPicker();
+}
+const dailyOnly = () => picker.value === 'daily';
+function selectTitles() {
+  if (grade.value === 'school') return schoolTitles;
+  if (Object.hasOwn(sets,grade.value)) return sets[grade.value].map(([title])=>title);
+  return [...articles.keys()];
+}
+const deckKey=()=>dailyOnly()?'zike.deck.daily':'zike.deck.word';
+picker.onchange=grade.onchange=()=>{
+  save('zike.collection.'+mode, mode==='word'?picker.value:grade.value);
+  reset();
+  focusEntry();
+};
+function syncPicker() {
+  picker.hidden=mode!=='word';
+  grade.hidden=mode==='word';
+  const choice=mode==='word'?picker:grade;
+  choice.value=read('zike.collection.'+mode)||'all';
+  if(!choice.value) choice.value='all';
+  $('#collectionSize').textContent=mode==='word' ? (dailyOnly()?dailySet.size:(typeof expandedRanks!=='undefined'&&!expandedRanks?20000:wordBank.length)).toLocaleString('zh-TW')+' 個詞語' : selectTitles().length+' 篇';
+}
 function planWords() {
-  const {seen=[],recent=[]}=read('zike.deck.word')||{};
+  const {seen=[],recent=[]}=read(deckKey())||{};
   const used=new Set(Array.isArray(seen)?seen:[]);
   const last=new Set(Array.isArray(recent)?recent:[]);
   const groups=[[],[],[],[]];
-  wordBank.forEach((word,i)=>groups[(used.has(word)?2:0)+(last.has(word)?1:0)].push(i));
+  const daily=dailyOnly();
+  const expanded=typeof expandedRanks==='undefined'||expandedRanks;
+  wordBank.forEach((word,i)=>{
+    if (daily ? !dailySet.has(word) : (!expanded && i>=20000)) return;
+    groups[(used.has(word)?2:0)+(last.has(word)?1:0)].push(i);
+  });
   const ids=[];
   for (const group of groups) {
     while (group.length && ids.length<minutes*256) {
@@ -357,8 +404,8 @@ function nextQuestion() {
   if(used.has(question)) used.clear();
   used.add(question);
   recent.push(question);
-  if(recent.length>wordBank.length/2) recent.shift();
-  save('zike.deck.word',{seen:[...used],recent});
+  if(recent.length>(dailyOnly()?dailySet.size:(typeof expandedRanks!=='undefined'&&!expandedRanks?20000:wordBank.length))/2) recent.shift();
+  save(deckKey(),{seen:[...used],recent});
   $('#word').textContent = question;
   $('#counter').textContent = '第 '+(answered+1)+' 題';
 }
@@ -389,7 +436,7 @@ function renderArticle(complete = false) {
 function newArticle() {
   const listening = mode === 'listen';
   const book = listening ? listeningBook : articles;
-  const title = draw(mode, [...book.keys()]);
+  const title = draw(grade.value==='all'?mode:mode+'.'+grade.value, selectTitles());
   reference = listening ? listenChars(book.get(title)) : [...book.get(title)];
   $('#articleTitle').textContent = title;
   $('#length').textContent = reference.length+(listening ? ' 字（不計標點）' : ' 字（含標點）');
@@ -457,13 +504,14 @@ function start() {
   startTime = performance.now();
   timer = setInterval(tick,160);
   if (mode!=='listen') beginRank(mode,minutes,mode==='word' ? wordPlan.ids :
-    [[...articles.keys()].indexOf($('#articleTitle').textContent)]);
+    [articleId($('#articleTitle').textContent)]);
   if (mode === 'word') {
     timeButtons.forEach(b=>b.disabled=true);
     $('#status').textContent = '選字完成後，按 Enter 送出。';
   }
 }
 function reset() {
+  syncPicker();
   cancelRank();
   stopReading();
   clearResult();
@@ -504,9 +552,13 @@ function reset() {
   $('label[for="draft"]').textContent = listening ? '輸入聽到的內容' : '輸入短文（含標點）';
   draft.placeholder = listening ? '聽完後打出你聽到的內容。' : '照著上方短文輸入，完成後按「交卷」。';
   $('#audioState').textContent = '';
-  if (listening) $('#status').textContent='共 30 篇。可重複播放，交卷後核對原文。標點和空格不計分。';
+  if (listening) $('#status').textContent='可重複播放，交卷後核對原文。標點和空格不計分。';
   updateStats(0,0);
   if (article) newArticle(); else nextQuestion();
+  if (mode!=='listen' && typeof expandedRanks!=='undefined' && !expandedRanks &&
+      (article ? articleId($('#articleTitle').textContent)>=400 : dailyOnly())) {
+    $('#status').textContent='新題庫尚未連上排名驗證，本輪可練習並查看分數。';
+  }
   tick();
 }
 function focusEntry() { (mode!=='word' ? draft : entry).focus(); }

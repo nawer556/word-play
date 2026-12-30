@@ -3,6 +3,8 @@ let playerName = '', boardMode = 'word', boardRequest = 0, submission = null;
 
 const boardNames = {word:'詞語', article:'短文'};
 const boardScope = '線上共用';
+// Old Workers still accept the original IDs while the answer key is being deployed.
+let expandedRanks = false;
 let boardLoading = false;
 
 async function api(path, options) {
@@ -11,6 +13,10 @@ async function api(path, options) {
   if (!response.ok) {
     const err = await response.json().catch(()=>({}));
     throw Object.assign(new Error(err.error || 'unavailable'), {status:response.status});
+  }
+  if (!expandedRanks && response.headers.get('X-Zike-Bank')==='9f17eb81cba1') {
+    expandedRanks=true;
+    if (playerName && !finished && startTime===null && typeof refreshBankHint==='function') refreshBankHint();
   }
   return response.json();
 }
@@ -23,6 +29,7 @@ function postRank(path, data) {
 let rankRun;
 function beginRank(mode,minutes,ids) {
   if (!RANK_API_ORIGIN) return;
+  if(!expandedRanks && ids.some(i=>i>=(mode==='word'?20000:400))) return;
   const run = rankRun = {mode,ids,name:playerName,answers:[]};
   run.ready = postRank('start',{name:run.name,mode,ids,minutes:mode==='word'?minutes:0})
     .then(data=>data.id).catch(()=>null);

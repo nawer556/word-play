@@ -1,4 +1,4 @@
-const bankHash = 'f67f97221cc70ff3c24e72dd2089a377ce8dd4ba29764102c082ddb5e8219d72';
+const bankHash = '9f17eb81cba1317c0961bb0160fa08e89927064d183a04d8373e7a27d59a4de2';
 const bankURL = 'https://nawer556.github.io/word-play/answers-' + bankHash.slice(0,12) + '.json';
 const sitekey = '0x4AAAAAAGupsKyJJ9RAkmCO';
 const maxCPM = 280;
@@ -45,7 +45,7 @@ function compare(target, typed) {
 function validDeck(mode,minutes,ids){
   const word = mode === 'word';
   return Array.isArray(ids) && ids.length === (word ? 256*minutes : 1)
-    && ids.every(x=>Number.isInteger(x)&&x>=0&&x<(word?20000:400))
+    && ids.every(x=>Number.isInteger(x)&&x>=0&&(word ? x<20530 : x<300 || (x>=380 && x<490)))
     && new Set(ids).size===ids.length;
 }
 async function start(db,p,now) {
@@ -124,7 +124,8 @@ async function finish(db,p,run,now){
   const items=(await bank())[run.mode];
   let good=0, errors=0, mid=0;
   for (let i=0;i<answers.length;i++) {
-    const target=items[ids[i]];
+    // IDs 300–379 belonged to removed works. Keep 380–399 stable for older clients.
+    const target=items[!word && ids[i]>=380 ? ids[i]-80 : ids[i]];
     if(!word && [...answers[i]].length<[...target].length) return fail('incomplete');
     const score=compare(target,word?answers[i].trim():answers[i]);
     good+=score.good;
@@ -199,7 +200,7 @@ export default {
   async fetch(request,env) {
     const origin=request.headers.get('Origin');
     if(origin && origin!==env.ALLOWED_ORIGIN) return fail('origin',403);
-    const cors={'Vary':'Origin','Access-Control-Allow-Origin':env.ALLOWED_ORIGIN};
+    const cors={'X-Zike-Bank':bankHash.slice(0,12),'Access-Control-Expose-Headers':'X-Zike-Bank','Vary':'Origin','Access-Control-Allow-Origin':env.ALLOWED_ORIGIN};
     if(request.method==='OPTIONS') return new Response(null,{status:204,headers:{...cors,
       'Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type','Access-Control-Max-Age':'3600'}});
     let response;

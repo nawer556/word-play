@@ -25,12 +25,12 @@ const origin='https://nawer556.github.io';
 const env={DB,ALLOWED_ORIGIN:origin,TURNSTILE_SECRET:'test-only'};
 let now=Date.now(), proof;
 Date.now=()=>now;
-const data=read('docs/answers-f67f97221cc7.json');
+const data=read('docs/answers-9f17eb81cba1.json');
 const {word,article}=JSON.parse(data);
 const client=runInNewContext(read('docs/daily-words.js')+'\n'+read('docs/bank.js')+'\nJSON.stringify([[...new Set(words)],[...new Map(passages).values()]])');
 assert.equal(client,JSON.stringify([word,article]));
 globalThis.fetch=async(url,options)=>{
-  if(url===origin+'/word-play/answers-f67f97221cc7.json')return new Response(data);
+  if(url===origin+'/word-play/answers-9f17eb81cba1.json')return new Response(data);
   if(url==='https://challenges.cloudflare.com/turnstile/v0/siteverify' && options.body.get('secret')===env.TURNSTILE_SECRET) return Response.json(proof);
   throw new Error('unexpected request');
 };
@@ -137,3 +137,15 @@ now+=60000;
 const mobileTrace=trace([...article[0]],1).map(([t,n,f],i)=>[t+(i%3)*5,n,f]);
 assert.equal((await call('finish',{...submit,id:mobile,samples:mobileTrace})).status,200);
 console.log('PASS variable touch input without key events');
+
+for(const i of [300,379,490])assert.equal((await call('start',{...art,ids:[i]})).status,400);
+for(const i of [299,380,399,400,429,459,489]){
+  const answer=article[i>=380?i-80:i];
+  const {id}=await call('start',{...art,ids:[i]});
+  now+=60000;
+  const result=await call('finish',{id,ids:[i],answers:[answer],samples:trace([...answer]),cut:0});
+  assert.equal(result.speed10,answer.length*10);
+}
+assert.ok((await call('start',{...opts,ids:[20529,...ids.slice(1)]})).id);
+assert.equal((await call('start',{...opts,ids:[20530,...ids.slice(1)]})).status,400);
+console.log('PASS modern bank transitions and upper limits');
